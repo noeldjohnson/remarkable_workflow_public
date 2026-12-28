@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""remarkable. Send PDFs to a reMarkable tablet and fetch them back with the ink.
+
+    remarkable send <file.pdf> [--folder Drafts] [--name "Name on device"] [--no-darken]
+    remarkable fetch <name or Folder/name> [--out DIR] [--dpi 100]
+    remarkable ls [folder]
+
+send   uploads the PDF into a folder on the device, creating the folder if
+       needed. The type is darkened for e-ink unless --no-darken is passed. A
+       document with the same name already on the device is never replaced,
+       since replacing it would discard any handwriting on it.
+fetch  downloads the document with the handwriting rendered onto the PDF. It
+       saves "<name> annotated <date>.pdf", a second copy ending in "color.pdf"
+       that keeps the pen colors, and one PNG for each page that carries ink,
+       so a model reads only the pages that were marked.
+ls     lists a folder on the device.
+
+Everything goes through the reMarkable cloud with rmapi (the ddvk fork,
+https://github.com/ddvk/rmapi). Log in once by running `rmapi ls` in a terminal
+and entering a code from https://my.remarkable.com/device/desktop/connect.
+
+Settings are environment variables, all optional.
+
+    RMAPI             path to rmapi. Default is the one on PATH.
+    REMARKABLE_OUT    where fetched copies go. Default ~/reMarkable/annotated.
+    REMARKABLE_STATE  where the send ledger lives. Default ~/.remarkable-workflow.
+
+Needs Python 3.8 or later, pikepdf for darkening and color, and pdftoppm from
+poppler for the page images.
+"""
+import argparse, datetime, json, os, re, shutil, subprocess, sys, tempfile, zipfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+
+RMAPI = os.environ.get("RMAPI") or shutil.which("rmapi") or os.path.expanduser("~/.local/bin/rmapi")
+STATE = os.path.expanduser(os.environ.get("REMARKABLE_STATE", "~/.remarkable-workflow"))
+OUT = os.path.expanduser(os.environ.get("REMARKABLE_OUT", "~/reMarkable/annotated"))
+LEDGER = os.path.join(STATE, "sent.tsv")
+
+
+def rm(*args, cwd=None):
+    """Run rmapi without prompts. Returns (exit code, combined output)."""
+    r = subprocess.run([RMAPI, "-ni", *args], capture_output=True, text=True, cwd=cwd)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def listing(folder=""):
+    code, out = rm("ls", folder) if folder else rm("ls")
+    if code != 0:
+        sys.exit("RMAPI FAILED. " + out)
+    return [tuple(l.split("\t", 1)) for l in out.splitlines() if "\t" in l]
+
+
+def ensure_folder(folder):
+    """Create a folder path on the device one level at a time."""
+    parent = ""
+    for part in [p for p in folder.split("/") if p]:
+        path = (parent + "/" + part).lstrip("/")
+        if ("[d]", part) not in listing(parent):
+            code, out = rm("mkdir", path)
+            if code != 0:
+                sys.exit("NOT SENT. Could not create folder %s. %s" % (path, out))
+        parent = path
+
+
+def send(a):
+    src = os.path.abspath(os.path.expanduser(a.file))
+    if not os.path.isfile(src) or os.path.getsize(src) == 0:
+        sys.exit("NOT SENT. Missing or empty file. " + src)
+    name = a.name or os.path.splitext(os.path.basename(src))[0]
+    name = re.sub(r"[/\\]", " ", name).strip()
+    ensure_folder(a.folder)
+    if any(n == name for _, n in listing(a.folder)):
+        sys.exit("NOT SENT. %s/%s is already on the device. Pass --name to send a new copy. "
+                 "Replacing it would discard any ink on it." % (a.folder, name))
+    with tempfile.TemporaryDirectory() as t:
+        tmp = os.path.join(t, name + os.path.splitext(src)[1])
+        shutil.copy(src, tmp)
+        # Darken the type for the e-ink screen. Pages and margins are untouched.
+        # A file that cannot be darkened goes as it is, and the last line says so.
+        dark = "as is"
+        if src.lower().endswith(".pdf") and not a.no_darken:
+            try:
+                from pdf_eink import darken
+                darken(src, tmp, a.thicken)
+                dark = "darkened"
+            except Exception as e:
+                shutil.copy(src, tmp)
+                dark = "NOT DARKENED. %s: %s" % (type(e).__name__, e)
+        code, out = rm("put", tmp, a.folder)
+    if code != 0:
+        sys.exit("NOT SENT. " + out)
+    os.makedirs(STATE, exist_ok=True)
+    with open(LEDGER, "a") as f:
+        f.write("%s/%s\t%s\t%s\n" % (a.folder, name, src, datetime.date.today().isoformat()))
+    print("SENT. %s/%s" % (a.folder, name))
+    print("from %s" % src)
+    print("type %s" % dark)
+
+
+def find(target):
+    """Resolve a name to one document path on the device."""
+    if "/" in target:
+        return target
+    code, out = rm("find", "/", re.escape(target))
+    if code != 0:
+        sys.exit("RMAPI FAILED. " + out)
+    hits = [l[4:].lstrip("/") for l in out.splitlines() if l.startswith("[f] ")
+            and not l[4:].lstrip("/").startswith("trash/")
+            and target.lower() in l.rsplit("/", 1)[-1].lower()]
+    if len(hits) != 1:
+        sys.exit("NO UNIQUE MATCH for %r. Found %s. Pass Folder/name to choose one."
+                 % (target, hits or "nothing"))
+    return hits[0]
+
+
+def source_of(path):
+    """The local file a device document was sent from, per the ledger."""
+    src = None
+    if os.path.exists(LEDGER):
+        for l in open(LEDGER):
+            p = l.rstrip("\n").split("\t")
+            if p[0] == path:
+                src = p[1]
+    return src
+
+
+def ink_pages(zpath):
+    """Pages that carry ink and pages the reader inserted, both 1-indexed."""
+    z = zipfile.ZipFile(zpath)
+    names = z.namelist()
+    inked = {os.path.basename(n)[:-3] for n in names if n.endswith(".rm")}
+    content = json.loads(z.read([n for n in names if n.endswith(".content")][0]))
+    inserted = []
+    if content.get("cPages"):
+        live = [p for p in content["cPages"]["pages"] if "deleted" not in p]
+        pages = [p["id"] for p in live]
+        # A page of the original PDF carries a redir entry. An inserted page does not.
+        inserted = [i + 1 for i, p in enumerate(live) if "redir" not in p]
+    else:
+        pages = [p if isinstance(p, str) else p.get("id") for p in content.get("pages", [])]
+    return [i + 1 for i, p in enumerate(pages) if p in inked], inserted
+
+
+def color_copy(dest):
+    """Write a second copy that keeps the pen colors. A failure never stops the fetch."""
+    out = dest[:-4] + " color.pdf"
+    try:
+        from ink_color import recolor, report
+        strokes, pages, black = recolor(dest, out)
+    except Exception as e:
+        return "NOT MADE. %s: %s. The gray copy above is complete." % (type(e).__name__, e)
+    if not strokes:
+        return "NOT MADE. No stroke carries a pen color. The gray copy above is complete."
+    return "%s\n         %s" % (out, report(strokes, pages, black))
+
+
+def fetch(a):
+    path = find(a.target)
+    name = path.split("/")[-1]
+    out = os.path.expanduser(a.out or OUT)
+    os.makedirs(out, exist_ok=True)
+    with tempfile.TemporaryDirectory() as t:
+        code, msg = rm("geta", path, cwd=t)
+        pdfs = [f for f in os.listdir(t) if f.endswith("-annotations.pdf")]
+        zips = [f for f in os.listdir(t) if f.endswith(".zip") or f.endswith(".rmdoc")]
+        if "has no pages" in msg:
+            print("FETCHED. %s\nNo ink. The document has not been opened on the device yet." % path)
+            return
+        if code != 0 or not pdfs:
+            sys.exit("FETCH FAILED. " + msg)
+        pages, inserted = ink_pages(os.path.join(t, zips[0])) if zips else ([], [])
+        stamp = datetime.date.today().isoformat()
+        dest = os.path.join(out, "%s annotated %s.pdf" % (name, stamp))
+        if pages:
+            # A copy with no ink is never saved, so it cannot overwrite an earlier inked copy.
+            shutil.copy(os.path.join(t, pdfs[0]), dest)
+    print("FETCHED. " + path)
+    print("source   %s" % (source_of(path) or "not in the ledger"))
+    if not pages:
+        print("No ink found on any page.")
+        return
+    print("saved    " + dest)
+    print("color    " + color_copy(dest))
+    if inserted:
+        print("NOTE. Note pages were inserted at %s. Each follows the page it comments on, so "
+              "page numbers after an inserted page run ahead of the source by one for each "
+              "insert." % ", ".join(map(str, inserted)))
+    print("ink on pages " + ", ".join(map(str, pages)))
+    pdftoppm = shutil.which("pdftoppm")
+    if not pdftoppm:
+        print("NO PAGE IMAGES. pdftoppm is not installed. Install poppler to get one PNG per inked page.")
+        return
+    pdir = os.path.join(out, "%s pages %s" % (name, stamp))
+    shutil.rmtree(pdir, ignore_errors=True)
+    os.makedirs(pdir)
+    # The page images come from the color copy when there is one, so a reader
+    # can tell pen colors apart.
+    render = dest[:-4] + " color.pdf"
+    if not os.path.exists(render):
+        render = dest
+    for p in pages:
+        subprocess.run([pdftoppm, "-r", str(a.dpi), "-f", str(p), "-l", str(p),
+                        "-png", "-singlefile", render, os.path.join(pdir, "p%03d" % p)], check=False)
+    print("page images in " + pdir)
+    for f in sorted(os.listdir(pdir)):
+        print("  " + os.path.join(pdir, f))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Send to and fetch from a reMarkable tablet.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("send", help="upload a PDF")
+    s.add_argument("file")
+    s.add_argument("--folder", default="Drafts")
+    s.add_argument("--name", help="name on the device, default the file name")
+    s.add_argument("--no-darken", action="store_true", help="send the file as it is, for scans")
+    s.add_argument("--thicken", type=float, default=0.2, help="stroke added to each glyph, in points")
+    s.set_defaults(fn=send)
+    f = sub.add_parser("fetch", help="download a document with its ink")
+    f.add_argument("target")
+    f.add_argument("--out", help="folder for the fetched copies")
+    f.add_argument("--dpi", type=int, default=100, help="resolution of the page images")
+    f.set_defaults(fn=fetch)
+    l = sub.add_parser("ls", help="list a folder on the device")
+    l.add_argument("folder", nargs="?", default="")
+    l.set_defaults(fn=lambda a: print("\n".join("%s\t%s" % x for x in listing(a.folder))))
+    a = ap.parse_args()
+    if not os.path.exists(RMAPI):
+        sys.exit("rmapi was not found. Install the ddvk fork from https://github.com/ddvk/rmapi "
+                 "or set RMAPI to its path.")
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
